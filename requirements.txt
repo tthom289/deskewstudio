@@ -1,0 +1,13 @@
+# Core
+numpy
+flask
+open3d
+
+# Bag reading (ROS 2 / MCAP)
+mcap
+mcap-ros2-support
+zstandard
+
+# Optional: LAS/LAZ import in the viewer
+laspy
+lazrs

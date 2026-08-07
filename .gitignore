@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Point cloud / bag data — outputs and inputs stay out of git
+*.pcd
+*.ply
+*.npz
+*.las
+*.laz
+*.mcap
+*.mcap.zstd
+*.obj
+
+# Editors / OS
+.vscode/
+.idea/
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Point Cloud Viewer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@700&family=Share+Tech+Mono&family=DM+Sans:wght@300;400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+  { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js" } }
+  </script>
+</head>
+<body>
+  <!-- ── Topbar ─────────────────────────────────────── -->
+  <div id="topbar">
+    <span id="app-title">Point Cloud Viewer</span>
+    <div id="topbar-right">
+      <button id="btn-mode-fps"   class="mode-btn active" title="FPS camera (F)">FPS</button>
+      <button id="btn-mode-orbit" class="mode-btn"        title="Orbit camera (O)">Orbit</button>
+      <button id="btn-hide-cursor" class="mode-btn" title="Hide cursor for screen recording">◎</button>
+      <button id="btn-theme" title="Toggle light / dark mode">☀</button>
+      <button id="btn-help"  title="Help (H)">?</button>
+    </div>
+  </div>
+
+  <!-- ── Main layout ───────────────────────────────── -->
+  <div id="main">
+
+    <!-- ── Sidebar ──────────────────────────────────── -->
+    <div id="sidebar">
+
+      <!-- Clouds panel -->
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-arrow">▼</span>
+          <span>Clouds</span>
+          <button id="btn-add" class="hdr-btn" title="Load files">⊕</button>
+        </div>
+        <div class="panel-body" id="cloud-panel-body">
+          <div id="cloud-list">
+            <div id="cloud-empty">Drop files or click ⊕ to load</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Display panel -->
+      <div class="panel">
+        <div class="panel-header collapsible">
+          <span class="panel-arrow">▼</span><span>Display</span>
+        </div>
+        <div class="panel-body">
+          <div class="row"><label>Point Size</label><span class="val" id="val-ps">2.0</span></div>
+          <input type="range" id="sl-ps" min="0.5" max="20" step="0.5" value="2">
+
+          <div class="row" style="margin-top:8px"><label>Color Mode</label></div>
+          <div class="btn-group" id="color-btns">
+            <button class="cbtn active" data-mode="height">Height</button>
+            <button class="cbtn"        data-mode="distance">Distance</button>
+            <button class="cbtn"        data-mode="white">White</button>
+            <button class="cbtn"        data-mode="compare">Compare</button>
+          </div>
+
+          <div class="row" style="margin-top:8px"><label>Display Density</label><span class="val" id="val-density">100%</span></div>
+          <input type="range" id="sl-density" min="1" max="100" step="1" value="100">
+
+          <div class="row" style="margin-top:10px">
+            <label>Eye-Dome Lighting</label>
+            <label class="toggle"><input type="checkbox" id="cb-edl"><span class="track"></span></label>
+          </div>
+          <div class="row"><label>Strength</label><span class="val" id="val-edls">1.0</span></div>
+          <input type="range" id="sl-edls" min="0.1" max="5" step="0.1" value="1">
+          <div class="row"><label>Radius</label><span class="val" id="val-edlr">1.5</span></div>
+          <input type="range" id="sl-edlr" min="0.5" max="5" step="0.5" value="1.5">
+        </div>
+      </div>
+
+      <!-- Scene Rotation panel -->
+      <div class="panel">
+        <div class="panel-header collapsible">
+          <span class="panel-arrow">▼</span><span>Scene Rotation</span>
+        </div>
+        <div class="panel-body">
+          <div class="rot-grid">
+            <button class="rot-btn" data-axis="x" data-dir="1">X +90°</button>
+            <button class="rot-btn" data-axis="x" data-dir="-1">X −90°</button>
+            <button class="rot-btn" data-axis="y" data-dir="1">Y +90°</button>
+            <button class="rot-btn" data-axis="y" data-dir="-1">Y −90°</button>
+            <button class="rot-btn" data-axis="z" data-dir="1">Z +90°</button>
+            <button class="rot-btn" data-axis="z" data-dir="-1">Z −90°</button>
+          </div>
+          <button id="btn-rot-reset" class="full-btn" style="margin-top:5px">↺ Reset Rotation</button>
+        </div>
+      </div>
+
+      <!-- Mesh panel -->
+      <div class="panel" id="panel-mesh">
+        <div class="panel-header collapsible">
+          <span class="panel-arrow">▼</span><span>Mesh</span>
+        </div>
+        <div class="panel-body">
+          <div id="mesh-cloud-lbl" class="info-text">Select a cloud in the list above</div>
+
+          <div class="row" style="margin-top:6px"><label>Poisson Depth</label><span class="val" id="val-mesh-depth">9</span></div>
+          <input type="range" id="sl-mesh-depth" min="6" max="11" step="1" value="9">
+          <div class="info-text" style="margin-bottom:2px">6=fast/coarse · 9=balanced · 11=fine/slow</div>
+
+          <div class="row" style="margin-top:4px">
+            <label>Pre-voxel (m)</label>
+            <input type="number" id="inp-mesh-vox" value="0.04" min="0.01" max="0.20" step="0.01"
+                   style="width:60px;background:var(--pbody);border:1px solid var(--bdr);border-radius:3px;
+                          color:var(--txt);padding:2px 5px;font-size:11px;outline:none;text-align:right">
+          </div>
+
+          <button id="btn-build-mesh" class="full-btn accent" style="margin-top:6px">Build Mesh</button>
+
+          <hr class="div" id="mesh-result-div" style="display:none">
+          <div id="mesh-info" class="info-text" style="display:none"></div>
+
+          <div id="mesh-controls" style="display:none">
+            <div class="row" style="margin-top:4px"><label>Opacity</label><span class="val" id="val-mesh-opacity">70%</span></div>
+            <input type="range" id="sl-mesh-opacity" min="10" max="100" step="5" value="70">
+            <div class="row" style="margin-top:4px">
+              <label>Wireframe overlay</label>
+              <label class="toggle"><input type="checkbox" id="cb-mesh-wire"><span class="track"></span></label>
+            </div>
+            <div style="display:flex;gap:4px;margin-top:6px">
+              <button id="btn-export-obj" class="full-btn" style="flex:1;margin-top:0">↓ OBJ</button>
+              <button id="btn-export-ply" class="full-btn" style="flex:1;margin-top:0">↓ PLY</button>
+              <button id="btn-remove-mesh" class="full-btn" style="flex:1;margin-top:0;color:var(--danger);border-color:rgba(255,68,85,0.3)">✕</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Alignment panel (shown only with 2+ clouds) -->
+      <div class="panel" id="panel-align" style="display:none">
+        <div class="panel-header collapsible">
+          <span class="panel-arrow">▼</span><span>Alignment</span>
+        </div>
+        <div class="panel-body">
+          <div id="align-status" class="info-text">Select source cloud (index 1+)</div>
+          <button id="btn-grab" class="full-btn">Grab / Drag Align</button>
+          <button id="btn-pick" class="full-btn">Pick Correspondences</button>
+          <button id="btn-icp"  class="full-btn">Run ICP</button>
+          <div id="pick-info" class="info-text" style="display:none"></div>
+          <hr class="div">
+          <button id="btn-merge" class="full-btn accent">Merge → PCD</button>
+        </div>
+      </div>
+
+      <!-- Tools panel -->
+      <div class="panel">
+        <div class="panel-header collapsible">
+          <span class="panel-arrow">▼</span><span>Tools</span>
+        </div>
+        <div class="panel-body">
+          <button id="btn-filter"    class="full-btn">Filter Outliers (X)</button>
+          <button id="btn-reset-cam" class="full-btn">Reset Camera (R)</button>
+          <button id="btn-save"      class="full-btn">Save PCD (F12)</button>
+        </div>
+      </div>
+
+      <!-- Bag Probe panel -->
+      <div class="panel">
+        <div class="panel-header collapsible">
+          <span class="panel-arrow">▼</span><span>Bag Probe</span>
+        </div>
+        <div class="panel-body">
+
+          <!-- Path display + change button -->
+          <div style="display:flex;gap:4px;margin-bottom:2px">
+            <input type="text" id="inp-bag-path" placeholder="Paste path + Enter, or use Open Bag…"
+                   style="flex:1;background:#1c1c2e;border:1px solid var(--bdr);border-radius:3px;
+                          color:var(--muted);padding:3px 6px;font-size:10px;outline:none;min-width:0;
+                          overflow:hidden;text-overflow:ellipsis">
+            <button id="btn-bag-change" class="cbtn" style="padding:2px 7px;font-size:11px;flex-shrink:0" title="Open file dialog">…</button>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;margin-top:2px">
+            <label style="font-size:10px;color:var(--muted);white-space:nowrap">Load (s)</label>
+            <input type="number" id="inp-bag-dur" value="60" min="0" step="10"
+                   style="width:52px;background:#1c1c2e;border:1px solid var(--bdr);border-radius:3px;
+                          color:var(--txt);padding:2px 5px;font-size:11px;outline:none;text-align:right">
+            <span style="font-size:10px;color:var(--muted)">0 = all</span>
+          </div>
+          <div id="bag-status" class="info-text" style="margin-bottom:2px">No bag loaded</div>
+
+          <hr class="div">
+
+          <!-- Frame navigation -->
+          <div style="display:flex;gap:4px;align-items:center">
+            <button id="btn-bag-first" class="cbtn" style="padding:2px 6px;font-size:11px" disabled title="First frame">⏮</button>
+            <button id="btn-bag-prev"  class="cbtn" style="padding:2px 7px;font-size:11px" disabled title="Prev frame">◄</button>
+            <span   id="bag-frame-lbl" class="val"  style="font-size:11px;flex:1;text-align:center">—</span>
+            <button id="btn-bag-next"  class="cbtn" style="padding:2px 7px;font-size:11px" disabled title="Next frame">►</button>
+            <button id="btn-bag-last"  class="cbtn" style="padding:2px 6px;font-size:11px" disabled title="Last frame">⏭</button>
+          </div>
+          <input type="range" id="sl-bag-frame" min="0" max="0" step="1" value="0" disabled style="margin:4px 0">
+
+          <!-- Mode controls -->
+          <div style="display:flex;gap:4px;margin-top:2px">
+            <button id="btn-bag-raw"   class="cbtn" style="flex:1;font-size:11px;padding:4px" disabled>Raw</button>
+            <button id="btn-bag-accum" class="cbtn" style="flex:1;font-size:11px;padding:4px" disabled>Accum</button>
+            <button id="btn-bag-clear" class="cbtn" style="flex:1;font-size:11px;padding:4px" disabled>Clear</button>
+          </div>
+          <button id="btn-bag-pandar-rot" class="full-btn" disabled style="font-size:11px;margin-top:4px">↻ Pandar40P scene rotation</button>
+
+          <hr class="div">
+
+          <!-- Calibration parameters -->
+          <div class="row">
+            <label>Rotation Axis</label>
+            <select id="sel-bag-axis"
+                    style="background:#1c1c2e;border:1px solid var(--bdr);color:var(--txt);
+                           padding:2px 4px;font-size:11px;border-radius:3px;outline:none" disabled>
+              <option value="x">X</option>
+              <option value="y" selected>Y</option>
+              <option value="z">Z</option>
+            </select>
+          </div>
+          <div class="row">
+            <label>Invert Rotation</label>
+            <label class="toggle">
+              <input type="checkbox" id="cb-bag-invert" checked disabled>
+              <span class="track"></span>
+            </label>
+          </div>
+          <div class="row">
+            <label>Angle Offset (°)</label>
+            <input type="number" id="inp-bag-offset" value="0" step="0.5"
+                   style="width:60px;background:var(--pbody);border:1px solid var(--bdr);border-radius:3px;
+                          color:var(--txt);padding:2px 5px;font-size:11px;outline:none;text-align:right" disabled>
+          </div>
+          <div class="row">
+            <label>Time Offset (ms)</label>
+            <input type="number" id="inp-bag-toff" value="0" step="5"
+                   style="width:60px;background:var(--pbody);border:1px solid var(--bdr);border-radius:3px;
+                          color:var(--txt);padding:2px 5px;font-size:11px;outline:none;text-align:right" disabled>
+          </div>
+
+          <hr class="div">
+
+          <!-- Stats -->
+          <div class="probe-stats">
+            <div class="probe-stat-row"><span class="probe-lbl">Frame</span>   <span id="ps-frame"  class="val">—</span></div>
+            <div class="probe-stat-row"><span class="probe-lbl">Encoder</span> <span id="ps-enc"    class="val">—</span></div>
+            <div class="probe-stat-row"><span class="probe-lbl">Span</span>    <span id="ps-span"   class="val">—</span></div>
+            <div class="probe-stat-row"><span class="probe-lbl">Points</span>  <span id="ps-pts"    class="val">—</span></div>
+            <div class="probe-stat-row"><span class="probe-lbl">Timing</span>  <span id="ps-timing" class="val" style="font-size:10px">—</span></div>
+          </div>
+
+        </div>
+      </div>
+
+      <!-- Deskew Pipeline panel -->
+      <div class="panel" id="panel-pipeline">
+        <div class="panel-header collapsible">
+          <span class="panel-arrow">▼</span><span>Deskew Pipeline</span>
+        </div>
+        <div class="panel-body">
+
+          <div class="info-text" id="pipe-bag">No bag selected — use Bag Probe above</div>
+
+          <!-- Calibration echo: mirrors the Bag Probe controls -->
+          <div class="probe-stats" style="margin-top:4px">
+            <div class="probe-stat-row">
+              <span class="probe-lbl">Calibration</span>
+              <span id="pipe-calib" class="val" style="font-size:10px">—</span>
+            </div>
+          </div>
+
+          <hr class="div">
+
+          <div class="row">
+            <label>Map voxel (m)</label>
+            <input type="number" id="inp-pipe-voxel" value="0.01" min="0" step="0.005"
+                   style="width:60px;background:var(--pbody);border:1px solid var(--bdr);border-radius:3px;
+                          color:var(--txt);padding:2px 5px;font-size:11px;outline:none;text-align:right">
+          </div>
+          <div class="row">
+            <label>Skip first clouds</label>
+            <input type="number" id="inp-pipe-skip" value="2" min="0" step="1"
+                   style="width:60px;background:var(--pbody);border:1px solid var(--bdr);border-radius:3px;
+                          color:var(--txt);padding:2px 5px;font-size:11px;outline:none;text-align:right">
+          </div>
+          <div class="row">
+            <label>Trim end (s)</label>
+            <input type="number" id="inp-pipe-trim" value="0" min="0" step="1"
+                   style="width:60px;background:var(--pbody);border:1px solid var(--bdr);border-radius:3px;
+                          color:var(--txt);padding:2px 5px;font-size:11px;outline:none;text-align:right">
+          </div>
+          <div class="row">
+            <label>Save halves</label>
+            <label class="toggle"><input type="checkbox" id="cb-pipe-halves"><span class="track"></span></label>
+          </div>
+
+          <button id="btn-pipe-run" class="full-btn accent" style="margin-top:6px">Run Half-Merge</button>
+
+          <!-- Progress -->
+          <div id="pipe-progress" style="display:none;margin-top:6px">
+            <div class="pipe-bar"><div class="pipe-bar-fill" id="pipe-bar-fill"></div></div>
+            <div class="info-text" id="pipe-stage" style="margin-top:3px">Starting…</div>
+            <pre id="pipe-log"></pre>
+            <button id="btn-pipe-cancel" class="full-btn"
+                    style="margin-top:4px;color:var(--danger);border-color:rgba(255,68,85,0.3)">Cancel</button>
+          </div>
+
+          <div id="pipe-result" class="info-text" style="display:none;margin-top:6px"></div>
+
+        </div>
+      </div>
+
+    </div><!-- /sidebar -->
+
+    <!-- ── Viewport ──────────────────────────────────── -->
+    <div id="viewport">
+      <div id="drop-zone">
+        <div id="drop-inner">
+          <div id="drop-icon">⬡</div>
+          <p>Drop PCD, PLY, NPZ, LAS, or LAZ files here</p>
+          <p class="sub">or</p>
+          <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
+            <button id="btn-browse">Browse Files</button>
+            <button id="btn-bag-open" class="drop-bag-btn">Open Bag…</button>
+          </div>
+          <p class="hint">Multiple files → compare mode with individual toggles</p>
+        </div>
+      </div>
+      <canvas id="gl-canvas" tabindex="0"></canvas>
+      <div id="toast"></div>
+      <div id="statusbar">
+        <span id="s-pts">—</span>
+        <span class="sep">|</span>
+        <span id="s-mode">FPS</span>
+        <span class="sep">|</span>
+        <span id="s-pos">—</span>
+        <span class="sep">|</span>
+        <span id="s-speed">—</span>
+      </div>
+    </div>
+
+  </div><!-- /main -->
+
+  <!-- ── Help overlay ──────────────────────────────── -->
+  <div id="help-overlay" style="display:none">
+    <div id="help-box">
+      <div class="help-title">Controls</div>
+
+      <div class="help-sec">FPS Mode</div>
+      <div class="help-grid">
+        <span>W / A / S / D</span><span>Move forward / left / back / right</span>
+        <span>Space / Ctrl</span><span>Move up / down</span>
+        <span>Left drag</span><span>Look around</span>
+        <span>Scroll</span><span>Adjust move speed</span>
+        <span>1 – 5</span><span>Speed presets</span>
+      </div>
+
+      <div class="help-sec">Orbit Mode</div>
+      <div class="help-grid">
+        <span>Left drag</span><span>Rotate around pivot</span>
+        <span>Middle / Right drag</span><span>Pan pivot</span>
+        <span>Scroll</span><span>Zoom in / out</span>
+      </div>
+
+      <div class="help-sec">General</div>
+      <div class="help-grid">
+        <span>O / F</span><span>Toggle Orbit / FPS camera</span>
+        <span>R</span><span>Reset camera to centroid</span>
+        <span>C</span><span>Cycle color mode</span>
+        <span>E</span><span>Toggle EDL</span>
+        <span>+ / −</span><span>Point size</span>
+        <span>X</span><span>Filter outliers (selected cloud)</span>
+        <span>Ctrl+Z</span><span>Undo last cloud translate / rotate</span>
+        <span>F12</span><span>Save selected cloud to PCD</span>
+        <span>H / ?</span><span>Toggle this help</span>
+      </div>
+
+      <button id="btn-close-help">Close</button>
+    </div>
+  </div>
+
+  <input type="file" id="file-input" multiple accept=".pcd,.ply,.npz,.las,.laz" style="display:none">
+  <script type="module" src="app.js"></script>
+</body>
+</html>
