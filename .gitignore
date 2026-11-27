@@ -6,6 +6,7 @@ venv/
 *.egg-info/
 
 # Point cloud / bag data — outputs and inputs stay out of git
+data/
 *.pcd
 *.ply
 *.npz

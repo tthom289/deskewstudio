@@ -3,6 +3,9 @@ numpy
 flask
 open3d
 
+# Native desktop window (falls back to a browser tab if absent)
+pywebview
+
 # Bag reading (ROS 2 / MCAP)
 mcap
 mcap-ros2-support

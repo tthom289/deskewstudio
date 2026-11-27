@@ -16,7 +16,7 @@ Usable two ways, and both produce identical output:
 
     # as a CLI
     python -m deskewstudio.pipeline <bag_path>
-    python -m deskewstudio.pipeline <bag_path> -o output.pcd
+    python -m deskewstudio.pipeline <bag_path> -o output.pcd   # → data/pcds/output.pcd
     python -m deskewstudio.pipeline <bag_path> --map-voxel 0.02
     python -m deskewstudio.pipeline <bag_path> --save-halves
 """
@@ -27,7 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import enable_utf8_console
+from . import enable_utf8_console, PCD_DIR, pcd_output_path
 from .deskew import (
     read_bag, parse_pointcloud2, deskew_cloud, filter_points,
     ROTATION_AXIS, ANGLE_OFFSET_DEG, ROTATION_CENTER,
@@ -38,53 +38,34 @@ from .jobs import JobCancelled
 
 
 def default_output_for(bag_path):
-    """Output name derived from the bag: <bag_stem>_halfmerge.pcd in the CWD."""
-    return Path(bag_path).resolve().stem + '_halfmerge.pcd'
+    """Output path derived from the bag: data/pcds/<bag_stem>_halfmerge.pcd."""
+    return str(PCD_DIR / (Path(bag_path).resolve().stem + '_halfmerge.pcd'))
 
 
-def half_merge(bag_path,
-               axis=ROTATION_AXIS,
-               invert=INVERT_ROTATION,
-               angle_offset_deg=ANGLE_OFFSET_DEG,
-               encoder_time_offset_ms=ENCODER_TIME_OFFSET_MS,
-               map_voxel=0.01,
-               trim_end=0.0,
-               skip_clouds=2,
-               save_halves=False,
-               output=None,
-               progress=None,
-               cancel=None):
-    """Deskew a whole bag, split by encoder half, merge, and write a PCD.
+def deskew_scan(bag_path,
+                axis=ROTATION_AXIS,
+                invert=INVERT_ROTATION,
+                angle_offset_deg=ANGLE_OFFSET_DEG,
+                encoder_time_offset_ms=ENCODER_TIME_OFFSET_MS,
+                trim_end=0.0,
+                skip_clouds=2,
+                report=lambda **kw: None,
+                check_cancel=lambda: None,
+                progress=None,
+                step_label='[2/3]'):
+    """Read a bag and deskew every cloud, tagging each with its platform phase.
 
-    progress: optional callable(stage=, current=, total=, message=)
-    cancel:   optional callable() -> bool, polled once per cloud
-    Returns a dict describing the result (see bottom of this function).
+    This is the half of the pipeline that both consumers share: the two-half
+    split just buckets the result at 180°, while the ICP slice merge cuts the
+    same frames into N overlapping windows. Keeping one deskew implementation
+    means a calibration fix can't land in one path and miss the other.
+
+    Returns (frames, angle_times, angles_unwrapped), where frames is a list of
+    (phase_rad, pts) in bag order — phase_rad is the platform angle at the
+    cloud's header time, unwrapped then folded to [0, 2π).
     """
-    import open3d as o3d
-
-    def report(**kw):
-        if progress is not None:
-            progress(**kw)
-        if 'message' in kw and kw['message']:
-            print(kw['message'])
-
-    def check_cancel():
-        if cancel is not None and cancel():
-            raise JobCancelled('Cancelled by user')
-
-    if output is None:
-        output = default_output_for(bag_path)
-    if not str(output).lower().endswith('.pcd'):
-        output = str(output) + '.pcd'
-
-    report(stage='read', message='=' * 60)
-    report(message='  Two-Half Deskew Merge')
-    report(message=f'  axis={axis}  invert={invert}  offset={angle_offset_deg}deg  '
-                   f'toff={encoder_time_offset_ms}ms')
-    report(message='=' * 60)
-
-    # ── Step 1: Read bag ──────────────────────────────────────────
-    report(stage='read', current=0, total=0, message='\n[1/3] Reading bag...')
+    report(stage='read', current=0, total=0,
+           message=f'\n[1/3] Reading bag...')
     # read_bag prints its own key lines, so the bridge forwards to the UI only
     angle_times, angle_values, raw_clouds = read_bag(
         bag_path,
@@ -105,18 +86,15 @@ def half_merge(bag_path,
 
     if not raw_clouds:
         raise ValueError('No point clouds left after trim/skip — '
-                         'lower --skip-clouds or --trim-end')
+                         'lower skip_clouds or trim_end')
 
     angles_unwrapped = np.unwrap(angle_values)
 
-    # ── Step 2: Deskew and split into halves ──────────────────────
     n_clouds = len(raw_clouds)
     report(stage='deskew', current=0, total=n_clouds,
-           message=f'\n[2/3] Deskewing {n_clouds} clouds and splitting into halves...')
-    half_a = []   # encoder angle in [0°, 180°)
-    half_b = []   # encoder angle in [180°, 360°)
-    counts = [0, 0]
+           message=f'\n{step_label} Deskewing {n_clouds} clouds...')
 
+    frames = []
     for i, (cloud_time_ns, cloud_msg) in enumerate(raw_clouds):
         check_cancel()
 
@@ -138,22 +116,87 @@ def half_merge(bag_path,
         if len(pts) == 0:
             continue
 
-        # Determine half by encoder angle at cloud header time
         t_clip = np.clip(float(cloud_time_ns), angle_times[0], angle_times[-1])
-        cloud_angle_rad = np.interp(t_clip, angle_times, angles_unwrapped)
-        cloud_angle_deg = np.degrees(cloud_angle_rad) % 360.0
-
-        if cloud_angle_deg < 180.0:
-            half_a.append(pts)
-            counts[0] += 1
-        else:
-            half_b.append(pts)
-            counts[1] += 1
+        phase  = float(np.interp(t_clip, angle_times, angles_unwrapped)) % (2 * np.pi)
+        frames.append((phase, pts))
 
         if (i + 1) % 10 == 0 or i + 1 == n_clouds:
             report(stage='deskew', current=i + 1, total=n_clouds,
-                   message=(f'  {i+1}/{n_clouds} clouds  (A:{counts[0]}  B:{counts[1]})'
-                            if (i + 1) % 50 == 0 else None))
+                   message=(f'  {i+1}/{n_clouds} clouds' if (i + 1) % 50 == 0 else None))
+
+    if not frames:
+        raise ValueError('Every cloud was empty after range filtering — '
+                         'check the range limits and mount calibration')
+    return frames, angle_times, angles_unwrapped
+
+
+def half_merge(bag_path,
+               axis=ROTATION_AXIS,
+               invert=INVERT_ROTATION,
+               angle_offset_deg=ANGLE_OFFSET_DEG,
+               encoder_time_offset_ms=ENCODER_TIME_OFFSET_MS,
+               map_voxel=0.01,
+               trim_end=0.0,
+               skip_clouds=2,
+               save_halves=False,
+               keep_halves=False,
+               write_merged=True,
+               output=None,
+               progress=None,
+               cancel=None):
+    """Deskew a whole bag, split by encoder half, merge, and write a PCD.
+
+    save_halves:  also write each half to its own PCD next to the output
+    keep_halves:  return the halves as arrays in 'points_a' / 'points_b'
+    write_merged: set False to stop after the split — no merge, no output file,
+                  for when you want to eyeball the two halves against each other
+                  before committing to a merge
+
+    progress: optional callable(stage=, current=, total=, message=)
+    cancel:   optional callable() -> bool, polled once per cloud
+    Returns a dict describing the result (see bottom of this function).
+    """
+    import open3d as o3d
+
+    def report(**kw):
+        if progress is not None:
+            progress(**kw)
+        if 'message' in kw and kw['message']:
+            print(kw['message'])
+
+    def check_cancel():
+        if cancel is not None and cancel():
+            raise JobCancelled('Cancelled by user')
+
+    if output is None:
+        output = default_output_for(bag_path)
+    if not str(output).lower().endswith('.pcd'):
+        output = str(output) + '.pcd'
+    output = str(pcd_output_path(output))   # bare names land in data/pcds/
+
+    report(stage='read', message='=' * 60)
+    report(message='  Two-Half Deskew Merge')
+    report(message=f'  axis={axis}  invert={invert}  offset={angle_offset_deg}deg  '
+                   f'toff={encoder_time_offset_ms}ms')
+    report(message='=' * 60)
+
+    # ── Step 1: Read bag ──────────────────────────────────────────
+    frames, angle_times, angles_unwrapped = deskew_scan(
+        bag_path, axis=axis, invert=invert,
+        angle_offset_deg=angle_offset_deg,
+        encoder_time_offset_ms=encoder_time_offset_ms,
+        trim_end=trim_end, skip_clouds=skip_clouds,
+        report=report, check_cancel=check_cancel, progress=progress)
+
+    # ── Step 2: Split into halves ─────────────────────────────────
+    half_a = []   # encoder angle in [0°, 180°)
+    half_b = []   # encoder angle in [180°, 360°)
+    for phase, pts in frames:
+        if np.degrees(phase) % 360.0 < 180.0:
+            half_a.append(pts)
+        else:
+            half_b.append(pts)
+    counts = [len(half_a), len(half_b)]
 
     report(message=f'\n  Half A (0-180°):   {counts[0]} clouds')
     report(message=f'  Half B (180-360°): {counts[1]} clouds')
@@ -184,6 +227,29 @@ def half_merge(bag_path,
         half_paths = [path_a, path_b]
         report(message=f'  Saved halves: {path_a}  {path_b}')
 
+    result = {
+        'counts':   [counts[0], counts[1]],
+        'n_pts_a':  int(len(pcd_a.points)),
+        'n_pts_b':  int(len(pcd_b.points)),
+        'halves':   half_paths,
+    }
+
+    # Hand the halves back as arrays so the caller can drop them straight into
+    # the viewer as two separately-coloured clouds. Costs one copy each; the
+    # alternative is writing PCDs and reading them back, which is slower and
+    # leaves files behind for what is usually a look-and-discard inspection.
+    if keep_halves:
+        result['points_a'] = np.asarray(pcd_a.points, dtype=np.float32)
+        result['points_b'] = np.asarray(pcd_b.points, dtype=np.float32)
+
+    if not write_merged:
+        report(stage='done', current=1, total=1,
+               message='\n  Split only — halves kept separate, nothing merged.')
+        result.update({'points': None, 'path': None,
+                       'n_total': result['n_pts_a'] + result['n_pts_b'],
+                       'n_downsampled': 0})
+        return result
+
     # ── Step 3: Merge and save ────────────────────────────────────
     check_cancel()
     report(stage='merge', current=0, total=1, message='\n[3/3] Merging...')
@@ -201,16 +267,13 @@ def half_merge(bag_path,
     report(stage='done', current=1, total=1,
            message=f'\n  Saved to {out_path}')
 
-    return {
+    result.update({
         'points':         np.asarray(merged.points, dtype=np.float32),
         'path':           out_path,
         'n_total':        int(n_total),
         'n_downsampled':  int(len(merged.points)),
-        'counts':         [counts[0], counts[1]],
-        'n_pts_a':        int(len(pcd_a.points)),
-        'n_pts_b':        int(len(pcd_b.points)),
-        'halves':         half_paths,
-    }
+    })
+    return result
 
 
 # ── CLI ───────────────────────────────────────────────────────────
@@ -219,7 +282,8 @@ def main():
     parser = argparse.ArgumentParser(description='Two-half deskew merge for Pandar40P')
     parser.add_argument('bag_path', help='Bag directory or .mcap file')
     parser.add_argument('-o', '--output', default=None,
-                        help='Output PCD (default: <bag_stem>_halfmerge.pcd)')
+                        help='Output PCD — a bare name goes to data/pcds/ '
+                             '(default: data/pcds/<bag_stem>_halfmerge.pcd)')
     parser.add_argument('--map-voxel', type=float, default=0.01,
                         help='Final voxel downsample in metres, 0 to disable (default: 0.01)')
     parser.add_argument('--trim-end', type=float, default=0,

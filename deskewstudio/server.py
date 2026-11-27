@@ -12,7 +12,6 @@ arbitrary server-side paths by design.
 
 import io
 import json as _json
-import math
 import os
 import sys
 import tempfile
@@ -24,7 +23,7 @@ from pathlib import Path
 import numpy as np
 from flask import Flask, send_from_directory, request, jsonify, Response
 
-from . import enable_utf8_console
+from . import enable_utf8_console, pcd_output_path
 from .deskew import (
     read_bag, parse_pointcloud2,
     ROTATION_AXIS, ANGLE_OFFSET_DEG, ROTATION_CENTER,
@@ -34,6 +33,7 @@ from .deskew import (
     parse_axis_mapping, apply_fwd_map, build_mount_rotation, apply_inv_map,
 )
 from .pipeline import half_merge, default_output_for
+from .tools import align_clouds, solve_mount_offset, inspect_bag, icp_slice_merge
 from .jobs import runner
 
 try:
@@ -71,7 +71,88 @@ BAG_DURATION_S = 60.0   # default seconds of bag to load; None = all
 
 # ── File loading ───────────────────────────────────────────────────
 
+# Server-side ceiling. Past this a cloud is thinned evenly on load so RAM stays
+# bounded (60 M float32 xyz ~ 720 MB). The viewer pulls far fewer than this —
+# see DISPLAY_MAX_PTS in app.js — but Save / Merge work on what is kept here.
+SERVER_MAX_PTS = 60_000_000
+
+_PLY_TYPES = {
+    'char': 'i1', 'int8': 'i1', 'uchar': 'u1', 'uint8': 'u1',
+    'short': 'i2', 'int16': 'i2', 'ushort': 'u2', 'uint16': 'u2',
+    'int': 'i4', 'int32': 'i4', 'uint': 'u4', 'uint32': 'u4',
+    'float': 'f4', 'float32': 'f4', 'double': 'f8', 'float64': 'f8',
+}
+
+def _ply_xyz_fast(path=None, data=None):
+    """xyz of a binary PLY straight into float32, without open3d.
+
+    open3d widens to float64 and then we copy back down, which for a 40 M point
+    file is ~1.5 GB of transient memory and most of the load time. Here the
+    vertex block is read once (memory-mapped from disk, or viewed in the upload
+    buffer). Returns None for anything outside the simple case — ascii, list
+    properties, vertex not the first element — and the caller uses open3d.
+    """
+    try:
+        if path is not None:
+            with open(path, 'rb') as f:
+                head = f.read(65536)
+        else:
+            head = bytes(data[:65536])
+        end = head.find(b'end_header')
+        nl  = head.find(b'\n', end) if end >= 0 else -1
+        if nl < 0:
+            return None
+        fmt, elems = None, []
+        for ln in head[:end].decode('ascii', 'replace').splitlines():
+            t = ln.split()
+            if not t:
+                continue
+            if t[0] == 'format':
+                fmt = t[1]
+            elif t[0] == 'element':
+                elems.append((t[1], int(t[2]), []))
+            elif t[0] == 'property':
+                if not elems or t[1] == 'list' or t[1] not in _PLY_TYPES:
+                    return None
+                elems[-1][2].append((t[2], _PLY_TYPES[t[1]]))
+        if fmt not in ('binary_little_endian', 'binary_big_endian'):
+            return None
+        if not elems or elems[0][0] != 'vertex':
+            return None
+        _, n, props = elems[0]
+        if not {'x', 'y', 'z'} <= {p for p, _ in props}:
+            return None
+        bo    = '<' if fmt == 'binary_little_endian' else '>'
+        dtype = np.dtype([(p, bo + d) for p, d in props])
+        if path is not None:
+            rec = np.memmap(path, dtype=dtype, mode='r', offset=nl + 1, shape=(n,))
+        else:
+            rec = np.frombuffer(data, dtype=dtype, count=n, offset=nl + 1)
+        pts = np.empty((n, 3), dtype=np.float32)
+        pts[:, 0] = rec['x']; pts[:, 1] = rec['y']; pts[:, 2] = rec['z']
+        del rec    # release the file mapping (Windows keeps the file locked otherwise)
+        return pts
+    except Exception as e:
+        print(f"  fast PLY read failed ({e}); falling back to open3d")
+        return None
+
+def _finish_points(pts: np.ndarray, label: str) -> np.ndarray:
+    """Drop non-finite rows, then thin evenly if past SERVER_MAX_PTS."""
+    ok = np.isfinite(pts).all(axis=1)
+    if not ok.all():
+        pts = pts[ok]
+    if len(pts) > SERVER_MAX_PTS:
+        n0  = len(pts)
+        idx = (np.arange(SERVER_MAX_PTS, dtype=np.float64) * (n0 / SERVER_MAX_PTS)).astype(np.int64)
+        pts = pts[idx]
+        print(f"  {label}: {n0:,} pts -> thinned to {len(pts):,} (SERVER_MAX_PTS)")
+    return pts
+
 def _read_pcd_ply(path: Path) -> np.ndarray:
+    if path.suffix.lower() == '.ply':
+        pts = _ply_xyz_fast(path=str(path))
+        if pts is not None:
+            return pts
     if not HAS_O3D:
         raise RuntimeError("open3d not installed — required for .pcd / .ply")
     pcd = o3d.io.read_point_cloud(str(path))
@@ -111,12 +192,14 @@ def _read_from_path(path: Path) -> np.ndarray:
         pts = _read_las(str(path))
     else:
         raise ValueError(f"Unsupported format: {suffix}")
-    ok = np.isfinite(pts).all(axis=1)
-    return pts[ok]
+    return _finish_points(pts, path.name)
 
 def _read_from_bytes(name: str, data: bytes) -> np.ndarray:
     suffix = Path(name).suffix.lower()
-    if suffix == ".npz":
+    fast   = _ply_xyz_fast(data=data) if suffix == ".ply" else None
+    if fast is not None:
+        pts = fast
+    elif suffix == ".npz":
         pts = _read_npz(data)
     elif suffix in (".las", ".laz"):
         pts = _read_las(io.BytesIO(data))
@@ -133,8 +216,7 @@ def _read_from_bytes(name: str, data: bytes) -> np.ndarray:
             except OSError: pass
     else:
         raise ValueError(f"Unsupported format: {suffix}")
-    ok = np.isfinite(pts).all(axis=1)
-    return pts[ok]
+    return _finish_points(pts, name)
 
 def _register(name: str, pts: np.ndarray, path: str = "") -> dict:
     """Put a cloud in the store and return the metadata the front-end needs.
@@ -203,9 +285,14 @@ def get_data(cid):
         pcd = pcd.voxel_down_sample(vox)
         pts = np.asarray(pcd.points, dtype=np.float32)
     max_pts = request.args.get("max_pts", type=int)
-    if max_pts and max_pts > 0 and len(pts) > max_pts:
-        stride = math.ceil(len(pts) / max_pts)
-        pts = pts[::stride]
+    if max_pts and 0 < max_pts < len(pts):
+        # Pick exactly max_pts, spread evenly — not pts[::stride]. An integer
+        # stride overshoots hard near the budget: 17.5 M points against a 5 M
+        # budget steps to stride 4 and returns 4.4 M, and 5.1 M against 5 M
+        # steps to 2 and throws away half the cloud to save 2%.
+        idx = (np.arange(max_pts, dtype=np.float64)
+               * (len(pts) / max_pts)).astype(np.int64)
+        pts = pts[idx]
     raw = pts.astype(np.float32).tobytes()
     return Response(raw, mimetype="application/octet-stream",
                     headers={"X-Point-Count": str(len(pts)),
@@ -275,11 +362,38 @@ def save():
     name = request.json.get("filename", _store.get(cid, {}).get("name", "output"))
     if not name.lower().endswith(".pcd"):
         name += ".pcd"
+    out = str(pcd_output_path(name))
     pts = _store[cid]["pts"].astype(np.float64)
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(pts)
-    o3d.io.write_point_cloud(name, pcd)
-    return jsonify({"ok": True, "path": name})
+    o3d.io.write_point_cloud(out, pcd)
+    return jsonify({"ok": True, "path": out})
+
+@app.route("/api/transform", methods=["POST"])
+def transform():
+    """Bake rigid transforms into stored clouds.
+
+    Body: {"transforms": [{"cloud_id": int, "matrix": 4x4 row-major}, ...]}
+
+    Used by the origin-plane tool, which sends one matrix per cloud so every
+    cloud lands in the same new frame. Applied to the stored points, so the
+    change survives Save / Merge / Mesh rather than being a view-only rotation.
+    """
+    items   = (request.json or {}).get("transforms", [])
+    updated = []
+    for it in items:
+        cid = it.get("cloud_id")
+        if cid not in _store:
+            continue
+        M = np.asarray(it.get("matrix"), dtype=np.float64)
+        if M.shape != (4, 4) or not np.isfinite(M).all():
+            return jsonify({"error": f"bad matrix for cloud {cid}"}), 400
+        pts = _store[cid]["pts"].astype(np.float64)
+        pts = (M[:3, :3] @ pts.T).T + M[:3, 3]
+        _store[cid]["pts"] = pts.astype(np.float32)
+        updated.append({"cloud_id": cid, "count": int(len(pts))})
+    return jsonify({"ok": True, "clouds": updated})
+
 
 @app.route("/api/mesh", methods=["POST"])
 def build_mesh():
@@ -389,21 +503,32 @@ def remove_mesh_entry(mid):
 def merge():
     if not HAS_O3D:
         return jsonify({"error": "open3d not available"}), 500
-    ids  = request.json["cloud_ids"]
-    name = request.json.get("filename", "merged")
+    d    = request.json or {}
+    ids  = d["cloud_ids"]
+    name = d.get("filename", "merged")
     if not name.lower().endswith(".pcd"):
         name += ".pcd"
+
+    # voxel 0 keeps every point — merging two halves to judge a calibration is
+    # exactly when you do not want the ghost quietly averaged away.
+    voxel = float(d.get("voxel", 0.02))
+    save  = bool(d.get("save", True))
+
     parts = [_store[i]["pts"].astype(np.float64) for i in ids if i in _store]
     if not parts:
         return jsonify({"error": "no clouds"}), 400
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(np.vstack(parts))
-    pcd = pcd.voxel_down_sample(0.02)
-    o3d.io.write_point_cloud(name, pcd)
+    if voxel > 0:
+        pcd = pcd.voxel_down_sample(voxel)
+
+    out = ""
+    if save:
+        out = str(pcd_output_path(name))
+        o3d.io.write_point_cloud(out, pcd)
     merged = np.asarray(pcd.points, dtype=np.float32)
-    stem = Path(name).stem
-    meta = _register(stem, merged, name)
-    return jsonify({"cloud": meta, "path": name})
+    meta = _register(Path(name).stem, merged, out)
+    return jsonify({"cloud": meta, "path": out})
 
 
 # ── Bag probe helpers ──────────────────────────────────────────────
@@ -531,6 +656,37 @@ def browse_bag():
         return jsonify({'path': path if path else None})
     except Exception as e:
         return jsonify({'path': None, 'error': str(e)})
+
+
+@app.route("/api/browse/cloud")
+def browse_cloud():
+    """Native multi-file dialog for point clouds. Returns server-side paths, so
+    the viewer loads them through /api/load instead of uploading the bytes —
+    a 1 GB file never has to pass through the page."""
+    import subprocess
+    script = (
+        "import tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "root.attributes('-topmost', True)\n"
+        "paths = filedialog.askopenfilenames(\n"
+        "    title='Open point clouds',\n"
+        "    filetypes=[('Point clouds', '*.pcd *.ply *.npz *.las *.laz'), ('All files', '*.*')]\n"
+        ")\n"
+        "print('\\n'.join(paths), end='')\n"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, '-c', script],
+            capture_output=True, text=True, timeout=600
+        )
+        if result.returncode != 0:
+            return jsonify({'paths': [], 'error': result.stderr.strip()[-300:] or 'dialog failed'})
+        paths = [p for p in result.stdout.split('\n') if p.strip()]
+        return jsonify({'paths': paths})
+    except Exception as e:
+        return jsonify({'paths': [], 'error': str(e)})
 
 
 @app.route("/api/bag/open", methods=["POST"])
@@ -663,6 +819,164 @@ def pipeline_halfmerge():
                     or default_output_for(path)})
 
 
+def _run_halfsplit(job, bag_path, kwargs):
+    """Worker body: deskew and split, then register each half as its own cloud.
+
+    No merge and no output file — the point is to look at the two halves against
+    each other first. Merging is a separate button once they look right.
+    """
+    result = half_merge(bag_path,
+                        progress=job.progress,
+                        cancel=job.cancelled,
+                        keep_halves=True,
+                        write_merged=False,
+                        **kwargs)
+    stem = Path(bag_path).resolve().stem
+    result.pop('points', None)
+    result['cloud_a'] = _register(f'{stem}_halfA', result.pop('points_a'))
+    result['cloud_b'] = _register(f'{stem}_halfB', result.pop('points_b'))
+    return result
+
+
+@app.route("/api/pipeline/halfsplit", methods=["POST"])
+def pipeline_halfsplit():
+    """Deskew a bag and load the two encoder halves as separate clouds."""
+    if not HAS_O3D:
+        return jsonify({"error": "open3d not available"}), 500
+
+    d    = request.json or {}
+    path = (d.get("path") or "").strip()
+    if not path:
+        return jsonify({"error": "No bag path provided"}), 400
+    if not Path(path).exists():
+        return jsonify({"error": f"Not found: {path}"}), 404
+
+    kwargs = dict(
+        axis                   = d.get("axis", ROTATION_AXIS),
+        invert                 = bool(d.get("invert", INVERT_ROTATION)),
+        angle_offset_deg       = float(d.get("offset_deg", ANGLE_OFFSET_DEG)),
+        encoder_time_offset_ms = float(d.get("toff_ms", ENCODER_TIME_OFFSET_MS)),
+        trim_end               = float(d.get("trim_end", 0.0)),
+        skip_clouds            = int(d.get("skip_clouds", 2)),
+        save_halves            = bool(d.get("save_halves", False)),
+        output                 = (d.get("output") or None),
+    )
+
+    try:
+        job = runner.start('half-split', lambda j: _run_halfsplit(j, path, kwargs))
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 409
+    return jsonify({"job_id": job.id})
+
+
+def _run_icpmerge(job, bag_path, kwargs):
+    result = icp_slice_merge(bag_path,
+                             progress=job.progress,
+                             cancel=job.cancelled,
+                             **kwargs)
+    pts = result.pop('points')
+    result['cloud'] = _register(Path(result['path']).stem, pts, result['path'])
+    return result
+
+
+@app.route("/api/pipeline/icpmerge", methods=["POST"])
+def pipeline_icpmerge():
+    """Slice-based ICP reconstruction — the no-calibration path to a merge."""
+    if not HAS_O3D:
+        return jsonify({"error": "open3d not available"}), 500
+
+    d    = request.json or {}
+    path = (d.get("path") or "").strip()
+    if not path:
+        return jsonify({"error": "No bag path provided"}), 400
+    if not Path(path).exists():
+        return jsonify({"error": f"Not found: {path}"}), 404
+
+    kwargs = dict(
+        axis                   = d.get("axis", ROTATION_AXIS),
+        invert                 = bool(d.get("invert", INVERT_ROTATION)),
+        angle_offset_deg       = float(d.get("offset_deg", ANGLE_OFFSET_DEG)),
+        encoder_time_offset_ms = float(d.get("toff_ms", ENCODER_TIME_OFFSET_MS)),
+        slices                 = int(d.get("slices", 12)),
+        overlap                = float(d.get("overlap", 2.0)),
+        voxel_size             = float(d.get("voxel", 0.05)),
+        min_fitness            = float(d.get("min_fitness", 0.3)),
+        independent_halves     = bool(d.get("independent_halves", True)),
+        map_voxel              = float(d.get("map_voxel", 0.0)),
+        trim_end               = float(d.get("trim_end", 0.0)),
+        skip_clouds            = int(d.get("skip_clouds", 2)),
+        output                 = (d.get("output") or None),
+    )
+
+    try:
+        job = runner.start('icp-slice-merge',
+                           lambda j: _run_icpmerge(j, path, kwargs))
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 409
+    return jsonify({"job_id": job.id})
+
+
+# ── Half-calibration tools ─────────────────────────────────────────
+
+@app.route("/api/tools/align", methods=["POST"])
+def tools_align():
+    """Measure the ghost offset between two clouds with ICP.
+
+    Reports only — nothing is moved. The viewer applies the returned matrix to
+    the source cloud's group so the alignment can be eyeballed and undone,
+    rather than being baked into the stored points like /api/icp does.
+    """
+    if not HAS_O3D:
+        return jsonify({"error": "open3d not available"}), 500
+    d = request.json or {}
+    src, tgt = d.get("src_id"), d.get("tgt_id")
+    if src not in _store or tgt not in _store:
+        return jsonify({"error": "cloud not found"}), 404
+    try:
+        res = align_clouds(_store[src]["pts"], _store[tgt]["pts"],
+                           icp_voxel=float(d.get("icp_voxel", 0.15)))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify(res)
+
+
+@app.route("/api/tools/solve-offset", methods=["POST"])
+def tools_solve_offset():
+    """Solve ROTATION_CENTER from the two halves (port of solve_mount_offset)."""
+    if not HAS_O3D:
+        return jsonify({"error": "open3d not available"}), 500
+    d = request.json or {}
+    a_id, b_id = d.get("a_id"), d.get("b_id")
+    if a_id not in _store or b_id not in _store:
+        return jsonify({"error": "cloud not found"}), 404
+    try:
+        res = solve_mount_offset(
+            _store[a_id]["pts"], _store[b_id]["pts"],
+            icp_voxel=float(d.get("icp_voxel", 0.15)),
+            rotation_axis=d.get("axis", ROTATION_AXIS),
+            current_center=d.get("center", ROTATION_CENTER))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify(res)
+
+
+@app.route("/api/bag/inspect", methods=["POST"])
+def bag_inspect():
+    """Encoder coverage and per-point timestamp health (port of inspect_bag)."""
+    d    = request.json or {}
+    path = (d.get("path") or "").strip()
+    if not path:
+        return jsonify({"error": "No bag path provided"}), 400
+    if not Path(path).exists():
+        return jsonify({"error": f"Not found: {path}"}), 404
+    try:
+        return jsonify(inspect_bag(path,
+                                  n_clouds=int(d.get("n_clouds", 3)),
+                                  skip=int(d.get("skip", 2))))
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route("/api/pipeline/status/<job_id>")
 def pipeline_status(job_id):
     job = runner.get(job_id)
@@ -678,10 +992,53 @@ def pipeline_cancel(job_id):
 
 # ── Entry point ────────────────────────────────────────────────────
 
+def serve(port=5173):
+    """Run the Flask app on loopback. Blocks.
+
+    Bind is 127.0.0.1 only in every mode — see the module docstring.
+    """
+    app.run(host="127.0.0.1", port=port, debug=False, threaded=True)
+
+
+def _take_flag(argv, *names):
+    """Remove the first of `names` present in argv. True if one was there."""
+    for name in names:
+        if name in argv:
+            argv.remove(name)
+            return True
+    return False
+
+
 def main(argv=None, port=5173, open_browser=True):
+    """CLI entry point.
+
+    Opens a native window by default; --web keeps the old browser behaviour.
+    Whatever survives flag parsing is a cloud to pre-load, handed to the
+    frontend through /api/startup.
+    """
     global _startup_args
     enable_utf8_console()
-    _startup_args = list(argv if argv is not None else sys.argv[1:])
+    argv = list(argv if argv is not None else sys.argv[1:])
+
+    web_mode = _take_flag(argv, '--web', '--browser')
+    debug    = _take_flag(argv, '--debug')
+    if '--port' in argv:
+        i = argv.index('--port')
+        try:
+            port = int(argv[i + 1])
+        except (IndexError, ValueError):
+            print('  --port needs a number')
+            return 2
+        del argv[i:i + 2]
+
+    _startup_args = argv
+
+    if not web_mode:
+        from .desktop import launch
+        if launch(port=port, debug=debug):
+            return 0
+        # No webview backend — a browser tab beats no viewer at all.
+        print('  Falling back to browser mode.')
 
     if open_browser:
         def _open():
@@ -691,7 +1048,8 @@ def main(argv=None, port=5173, open_browser=True):
 
     print(f"\n  DeskewStudio  ->  http://localhost:{port}")
     print("  Ctrl+C to quit\n")
-    app.run(host="127.0.0.1", port=port, debug=False, threaded=True)
+    serve(port)
+    return 0
 
 
 if __name__ == "__main__":
