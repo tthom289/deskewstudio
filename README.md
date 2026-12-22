@@ -304,6 +304,11 @@ is 32 MB in binary, and would be several times that as text.
 - **Bags:** `.mcap` (and `.mcap.zstd`, decompressed on open)
 - **Clouds:** `.pcd`, `.ply`, `.npz`, `.las`, `.laz`
 
+## Support this project
+
+If DeskewStudio is useful to you, you can [leave a tip on Ko-fi](https://ko-fi.com/subterraneansystems).
+Tips go toward parts and prototypes.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
